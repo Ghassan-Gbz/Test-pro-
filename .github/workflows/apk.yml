@@ -1,0 +1,688 @@
+name: Build Full-Feature APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Extract uploaded ZIP
+        run: |
+          unzip -o "*.zip" -d temp_extract
+          SUBDIR=$(find temp_extract -maxdepth 2 -name "package.json" -printf "%h\n" | head -n 1)
+          if [ -z "$SUBDIR" ]; then
+            echo "ERROR: package.json not found inside uploaded ZIP"
+            exit 1
+          fi
+          cp -r "$SUBDIR"/. .
+          rm -rf temp_extract
+
+      - name: Install dependencies and build web app
+        run: |
+          npm install
+          npm run build
+
+      - name: Inject Web-to-Android Share & Download Bridge
+        run: |
+          cat << 'EOF' > dist/native-bridge.js
+          (function () {
+            if (window.__TESTPRO_NATIVE_BRIDGE__) return;
+            window.__TESTPRO_NATIVE_BRIDGE__ = true;
+            var blobStore = new Map();
+            var origCreate = URL.createObjectURL.bind(URL);
+            var origRevoke = URL.revokeObjectURL.bind(URL);
+            var origClick = HTMLAnchorElement.prototype.click;
+            var origOpen = window.open ? window.open.bind(window) : null;
+            var origPrint = window.print ? window.print.bind(window) : null;
+            var origClip = navigator.clipboard || null;
+
+            URL.createObjectURL = function (obj) {
+              var u = origCreate(obj);
+              if (obj instanceof Blob) blobStore.set(u, obj);
+              return u;
+            };
+            URL.revokeObjectURL = function (u) {
+              setTimeout(function () {
+                blobStore.delete(u);
+                try { origRevoke(u); } catch (e) {}
+              }, 15000);
+            };
+
+            function guessMime(name) {
+              var l = String(name || '').toLowerCase();
+              if (l.endsWith('.png')) return 'image/png';
+              if (l.endsWith('.jpg') || l.endsWith('.jpeg')) return 'image/jpeg';
+              if (l.endsWith('.webp')) return 'image/webp';
+              if (l.endsWith('.gif')) return 'image/gif';
+              if (l.endsWith('.pdf')) return 'application/pdf';
+              if (l.endsWith('.json')) return 'application/json';
+              if (l.endsWith('.csv')) return 'text/csv';
+              if (l.endsWith('.txt')) return 'text/plain';
+              return '';
+            }
+            function extFor(mime) {
+              var m = String(mime || '').toLowerCase();
+              if (m.indexOf('image/png') === 0) return '.png';
+              if (m.indexOf('image/jpeg') === 0) return '.jpg';
+              if (m.indexOf('image/webp') === 0) return '.webp';
+              if (m.indexOf('application/pdf') === 0) return '.pdf';
+              if (m.indexOf('application/json') === 0) return '.json';
+              if (m.indexOf('text/csv') === 0) return '.csv';
+              if (m.indexOf('text/plain') === 0) return '.txt';
+              return '';
+            }
+            function ensureName(name, mime) {
+              var c = String(name || '').replace(/[\\/:*?"<>|]/g, '_').trim();
+              var ext = extFor(mime);
+              if (!c) return 'TestPro_Report_' + Date.now() + (ext || '.bin');
+              return (c.indexOf('.') === -1 && ext) ? c + ext : c;
+            }
+            function isExt(url) {
+              return /^(whatsapp:|mailto:|tel:|sms:|tg:|intent:|market:|https?:\/\/(wa\.me|api\.whatsapp\.com|web\.whatsapp\.com|t\.me))/i.test(String(url || '').trim());
+            }
+            function toDataUrl(blob) {
+              return new Promise(function (res, rej) {
+                var r = new FileReader();
+                r.onloadend = function () { res(String(r.result || '')); };
+                r.onerror = rej;
+                r.readAsDataURL(blob);
+              });
+            }
+            async function saveUrl(url, name) {
+              if (!window.AndroidBridge) return;
+              try {
+                if (url.indexOf('data:') === 0) {
+                  var m = /^data:([^;,]+)/i.exec(url);
+                  var dm = m ? m[1] : 'application/octet-stream';
+                  window.AndroidBridge.saveBase64(url, ensureName(name, dm), dm);
+                  return;
+                }
+                var b = blobStore.get(url);
+                if (!b) b = await (await fetch(url)).blob();
+                var mime = b.type || guessMime(name) || 'application/octet-stream';
+                window.AndroidBridge.saveBase64(await toDataUrl(b), ensureName(name, mime), mime);
+              } catch (e) {
+                window.AndroidBridge.showToast('Download failed: ' + (e && e.message ? e.message : 'Error'));
+              }
+            }
+            function defNav(k, v) {
+              try { Object.defineProperty(navigator, k, { configurable: true, writable: true, value: v }); }
+              catch (e) {
+                try { Object.defineProperty(Navigator.prototype, k, { configurable: true, writable: true, value: v }); } catch (e2) {}
+              }
+            }
+
+            defNav('canShare', function (d) {
+              return !!(window.AndroidBridge && d && (d.title || d.text || d.url || (d.files && d.files.length > 0)));
+            });
+            defNav('share', async function (d) {
+              if (!window.AndroidBridge) throw new Error('Android share bridge unavailable');
+              if (!d) return;
+              var title = d.title ? String(d.title) : '';
+              var text = d.text ? String(d.text) : '';
+              var url = d.url ? String(d.url) : '';
+              if (url && !/^blob:|^data:/i.test(url) && text.indexOf(url) === -1) {
+                text = text ? (text + '\n' + url) : url;
+              }
+              if (d.files && d.files.length > 0) {
+                if (d.files.length === 1) {
+                  var f = d.files[0];
+                  var fm = f.type || guessMime(f.name) || 'application/octet-stream';
+                  window.AndroidBridge.shareFile(await toDataUrl(f), ensureName(f.name, fm), fm, title, text);
+                  return;
+                }
+                var arr = [];
+                for (var i = 0; i < d.files.length; i++) {
+                  var it = d.files[i];
+                  var im = it.type || guessMime(it.name) || 'application/octet-stream';
+                  arr.push({ dataUrl: await toDataUrl(it), name: ensureName(it.name, im), mimeType: im });
+                }
+                window.AndroidBridge.shareFiles(JSON.stringify(arr), title, text);
+                return;
+              }
+              if (text || title) window.AndroidBridge.shareText(title, text || title);
+            });
+            defNav('clipboard', {
+              writeText: function (t) {
+                return new Promise(function (res, rej) {
+                  try {
+                    if (window.AndroidBridge) {
+                      window.AndroidBridge.copyText(String(t == null ? '' : t));
+                      res();
+                    } else if (origClip && origClip.writeText) {
+                      origClip.writeText(t).then(res, rej);
+                    } else {
+                      rej(new Error('Clipboard unavailable'));
+                    }
+                  } catch (e) { rej(e); }
+                });
+              },
+              readText: function () {
+                return (origClip && origClip.readText) ? origClip.readText() : Promise.resolve('');
+              }
+            });
+
+            HTMLAnchorElement.prototype.click = function () {
+              var href = this.getAttribute('href') || this.href || '';
+              var dl = this.getAttribute('download') || '';
+              if (window.AndroidBridge) {
+                if (href.indexOf('blob:') === 0 || href.indexOf('data:') === 0) { saveUrl(href, dl); return; }
+                if (isExt(href)) { window.AndroidBridge.openExternal(href); return; }
+              }
+              return origClick.apply(this, arguments);
+            };
+            document.addEventListener('click', function (e) {
+              if (!window.AndroidBridge) return;
+              var n = e.target;
+              while (n && n.tagName !== 'A') n = n.parentElement;
+              if (!n) return;
+              var href = n.getAttribute('href') || '';
+              if (!href) return;
+              if (isExt(href)) {
+                e.preventDefault(); e.stopPropagation();
+                window.AndroidBridge.openExternal(href);
+              } else if (n.hasAttribute('download') && (href.indexOf('blob:') === 0 || href.indexOf('data:') === 0)) {
+                e.preventDefault(); e.stopPropagation();
+                saveUrl(href, n.getAttribute('download') || '');
+              }
+            }, true);
+            window.open = function (u) {
+              var s = String(u || '');
+              if (window.AndroidBridge && s && s !== 'about:blank') {
+                if (s.indexOf('blob:') === 0 || s.indexOf('data:') === 0) { saveUrl(s, ''); return null; }
+                if (isExt(s) || /^https?:\/\//i.test(s)) { window.AndroidBridge.openExternal(s); return null; }
+              }
+              return origOpen ? origOpen.apply(window, arguments) : null;
+            };
+            window.print = function () {
+              if (window.AndroidBridge) window.AndroidBridge.printPage();
+              else if (origPrint) origPrint();
+            };
+          })();
+          EOF
+          node - << 'EOF'
+          const fs = require('fs');
+          const p = 'dist/index.html';
+          let html = fs.readFileSync(p, 'utf8');
+          if (!html.includes('native-bridge.js')) {
+            html = html.replace(/<head[^>]*>/i, (m) => m + '\n    <script src="./native-bridge.js"></script>');
+            fs.writeFileSync(p, html, 'utf8');
+          }
+          EOF
+
+      - name: Configure Capacitor Android
+        run: |
+          npm install @capacitor/core @capacitor/cli @capacitor/android
+          npx cap init "TestPro Marks" "com.testpro.marks" --web-dir=dist
+          npx cap add android
+          npx cap sync android
+
+      - name: Add Native Android Share, Download & Print Bridge
+        run: |
+          mkdir -p android/app/src/main/res/xml
+          cat << 'EOF' > android/app/src/main/res/xml/file_paths.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths xmlns:android="http://schemas.android.com/apk/res/android">
+              <cache-path name="cache" path="." />
+              <files-path name="files" path="." />
+              <external-path name="external" path="." />
+              <external-cache-path name="ext_cache" path="." />
+              <external-files-path name="ext_files" path="." />
+          </paths>
+          EOF
+
+          mkdir -p android/app/src/main/java/com/testpro/marks
+          cat << 'EOF' > android/app/src/main/java/com/testpro/marks/MainActivity.java
+          package com.testpro.marks;
+
+          import android.Manifest;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.media.MediaScannerConnection;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.print.PrintAttributes;
+          import android.print.PrintManager;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.MimeTypeMap;
+          import android.webkit.URLUtil;
+          import android.webkit.WebView;
+          import android.widget.Toast;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import androidx.core.content.FileProvider;
+          import com.getcapacitor.BridgeActivity;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStream;
+          import java.util.ArrayList;
+
+          public class MainActivity extends BridgeActivity {
+              private static final int REQ_STORAGE = 1001;
+              private byte[] pendingBytes;
+              private String pendingName;
+              private String pendingMime;
+
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  try {
+                      if (getBridge() == null) return;
+                      WebView wv = getBridge().getWebView();
+                      if (wv == null) return;
+                      wv.getSettings().setDomStorageEnabled(true);
+                      wv.getSettings().setAllowFileAccess(true);
+                      wv.getSettings().setJavaScriptCanOpenWindowsAutomatically(true);
+                      wv.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
+                      wv.setDownloadListener((url, ua, cd, mime, len) -> {
+                          if (url == null) return;
+                          String name = URLUtil.guessFileName(url, cd, mime);
+                          String sm = mime != null ? mime : "application/octet-stream";
+                          if (url.startsWith("data:")) {
+                              new AndroidBridge().saveBase64(url, name, sm);
+                          } else if (url.startsWith("blob:")) {
+                              String js = "(async function(){try{const r=await fetch(" + JSONObject.quote(url)
+                                      + ");const b=await r.blob();const fr=new FileReader();"
+                                      + "fr.onloadend=function(){if(window.AndroidBridge){window.AndroidBridge.saveBase64(fr.result,"
+                                      + JSONObject.quote(name) + ",b.type||'application/octet-stream');}};"
+                                      + "fr.readAsDataURL(b);}catch(e){}})();";
+                              wv.post(() -> wv.evaluateJavascript(js, null));
+                          } else {
+                              new AndroidBridge().openExternal(url);
+                          }
+                      });
+                  } catch (Exception ignored) {}
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  if (requestCode == REQ_STORAGE && pendingBytes != null) {
+                      final byte[] b = pendingBytes;
+                      final String n = pendingName, m = pendingMime;
+                      pendingBytes = null; pendingName = null; pendingMime = null;
+                      if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                          new Thread(() -> saveLegacy(b, n, m)).start();
+                      } else {
+                          new Thread(() -> shareSingle(b, n, m, "Save or Share File", "")).start();
+                      }
+                  }
+              }
+
+              private void toast(final String msg) {
+                  runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show());
+              }
+
+              private byte[] decodeData(String in) {
+                  String s = in == null ? "" : in;
+                  int c = s.indexOf(',');
+                  return Base64.decode(c >= 0 ? s.substring(c + 1) : s, Base64.DEFAULT);
+              }
+
+              private String resolveMime(String raw, String name) {
+                  String m = raw == null ? "" : raw.trim().toLowerCase();
+                  if (!m.isEmpty() && !m.equals("application/octet-stream")) return m;
+                  if (name != null) {
+                      String l = name.toLowerCase();
+                      if (l.endsWith(".png")) return "image/png";
+                      if (l.endsWith(".jpg") || l.endsWith(".jpeg")) return "image/jpeg";
+                      if (l.endsWith(".webp")) return "image/webp";
+                      if (l.endsWith(".pdf")) return "application/pdf";
+                      if (l.endsWith(".json")) return "application/json";
+                      if (l.endsWith(".csv")) return "text/csv";
+                      if (l.endsWith(".txt")) return "text/plain";
+                      int d = l.lastIndexOf('.');
+                      if (d >= 0 && d < l.length() - 1) {
+                          String em = MimeTypeMap.getSingleton().getMimeTypeFromExtension(l.substring(d + 1));
+                          if (em != null && !em.isEmpty()) return em;
+                      }
+                  }
+                  return "application/octet-stream";
+              }
+
+              private String cleanName(String raw, String mime) {
+                  String s = (raw == null ? "" : raw).replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+                  while (s.startsWith(".")) s = s.substring(1);
+                  if (s.isEmpty()) s = "TestPro_Report_" + System.currentTimeMillis();
+                  if (!s.contains(".")) {
+                      String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+                      if (ext == null || ext.isEmpty()) {
+                          if ("application/json".equals(mime)) ext = "json";
+                          else if ("text/csv".equals(mime)) ext = "csv";
+                          else if ("text/plain".equals(mime)) ext = "txt";
+                          else if ("image/png".equals(mime)) ext = "png";
+                          else if ("image/jpeg".equals(mime)) ext = "jpg";
+                          else if ("application/pdf".equals(mime)) ext = "pdf";
+                      }
+                      if (ext != null && !ext.isEmpty()) s = s + "." + ext;
+                  }
+                  return s;
+              }
+
+              private Uri writeCacheUri(byte[] bytes, String name) throws Exception {
+                  File dir = new File(getCacheDir(), "shared_reports");
+                  if (!dir.exists()) dir.mkdirs();
+                  File[] old = dir.listFiles();
+                  long cutoff = System.currentTimeMillis() - 86400000L;
+                  if (old != null) {
+                      for (File f : old) if (f.lastModified() < cutoff) f.delete();
+                  }
+                  File out = new File(dir, name);
+                  try (FileOutputStream fos = new FileOutputStream(out)) {
+                      fos.write(bytes);
+                      fos.flush();
+                  }
+                  return FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", out);
+              }
+
+              private void shareSingle(byte[] bytes, String rawName, String rawMime, String title, String text) {
+                  try {
+                      final String mime = resolveMime(rawMime, rawName);
+                      final String name = cleanName(rawName, mime);
+                      final Uri uri = writeCacheUri(bytes, name);
+                      runOnUiThread(() -> {
+                          try {
+                              Intent i = new Intent(Intent.ACTION_SEND);
+                              i.setType(mime);
+                              i.putExtra(Intent.EXTRA_STREAM, uri);
+                              if (title != null && !title.isEmpty()) i.putExtra(Intent.EXTRA_SUBJECT, title);
+                              if (text != null && !text.isEmpty()) i.putExtra(Intent.EXTRA_TEXT, text);
+                              i.setClipData(ClipData.newRawUri(name, uri));
+                              i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                              Intent ch = Intent.createChooser(i, (title != null && !title.isEmpty()) ? title : "Share Report");
+                              ch.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                              startActivity(ch);
+                          } catch (Exception e) { toast("Share failed: " + e.getMessage()); }
+                      });
+                  } catch (Exception e) { toast("Share failed: " + e.getMessage()); }
+              }
+
+              private void saveLegacy(byte[] bytes, String name, String mime) {
+                  try {
+                      boolean img = mime.startsWith("image/") && !mime.equals("image/svg+xml");
+                      File root = Environment.getExternalStoragePublicDirectory(img ? Environment.DIRECTORY_PICTURES : Environment.DIRECTORY_DOWNLOADS);
+                      File dir = new File(root, "TestPro");
+                      if (!dir.exists()) dir.mkdirs();
+                      File out = new File(dir, name);
+                      if (out.exists()) out = new File(dir, System.currentTimeMillis() + "_" + name);
+                      try (FileOutputStream fos = new FileOutputStream(out)) {
+                          fos.write(bytes);
+                          fos.flush();
+                      }
+                      MediaScannerConnection.scanFile(this, new String[]{out.getAbsolutePath()}, new String[]{mime}, null);
+                      toast((img ? "Saved to Gallery (Pictures/TestPro): " : "Saved to Downloads/TestPro: ") + out.getName());
+                  } catch (Exception e) {
+                      toast("Opening share menu to save...");
+                      shareSingle(bytes, name, mime, "Save File", "");
+                  }
+              }
+
+              private boolean saveMediaStore(byte[] bytes, String name, String mime, boolean toImg) {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false;
+                  ContentResolver r = getContentResolver();
+                  ContentValues v = new ContentValues();
+                  v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                  v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                  v.put(MediaStore.MediaColumns.RELATIVE_PATH, (toImg ? Environment.DIRECTORY_PICTURES : Environment.DIRECTORY_DOWNLOADS) + "/TestPro");
+                  v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                  Uri col = toImg ? MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) : MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                  Uri uri = null;
+                  try {
+                      uri = r.insert(col, v);
+                      if (uri == null) return false;
+                      try (OutputStream os = r.openOutputStream(uri)) {
+                          if (os == null) return false;
+                          os.write(bytes);
+                          os.flush();
+                      }
+                      v.clear();
+                      v.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                      r.update(uri, v, null, null);
+                      toast((toImg ? "Saved to Gallery (Pictures/TestPro): " : "Saved to Downloads/TestPro: ") + name);
+                      return true;
+                  } catch (Exception e) {
+                      if (uri != null) { try { r.delete(uri, null, null); } catch (Exception ignored) {} }
+                      return false;
+                  }
+              }
+
+              public class AndroidBridge {
+                  @JavascriptInterface
+                  public void shareText(final String title, final String text) {
+                      runOnUiThread(() -> {
+                          try {
+                              Intent i = new Intent(Intent.ACTION_SEND);
+                              i.setType("text/plain");
+                              if (title != null && !title.isEmpty()) i.putExtra(Intent.EXTRA_SUBJECT, title);
+                              i.putExtra(Intent.EXTRA_TEXT, text != null ? text : "");
+                              startActivity(Intent.createChooser(i, (title != null && !title.isEmpty()) ? title : "Share Text"));
+                          } catch (Exception e) { toast("Share failed: " + e.getMessage()); }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void shareFile(final String dataUrl, final String name, final String mime, final String title, final String text) {
+                      new Thread(() -> {
+                          try { shareSingle(decodeData(dataUrl), name, mime, title, text); }
+                          catch (Exception e) { toast("Share failed: " + e.getMessage()); }
+                      }).start();
+                  }
+
+                  @JavascriptInterface
+                  public void shareFiles(final String jsonStr, final String title, final String text) {
+                      new Thread(() -> {
+                          try {
+                              JSONArray arr = new JSONArray(jsonStr);
+                              if (arr.length() == 0) return;
+                              if (arr.length() == 1) {
+                                  JSONObject o = arr.getJSONObject(0);
+                                  shareSingle(decodeData(o.optString("dataUrl", "")), o.optString("name", "report"), o.optString("mimeType", ""), title, text);
+                                  return;
+                              }
+                              final ArrayList<Uri> uris = new ArrayList<>();
+                              ClipData clip = null;
+                              boolean allImg = true;
+                              String common = null;
+                              for (int i = 0; i < arr.length(); i++) {
+                                  JSONObject o = arr.getJSONObject(i);
+                                  String rn = o.optString("name", "file_" + i);
+                                  String sm = resolveMime(o.optString("mimeType", ""), rn);
+                                  String sn = cleanName(rn, sm);
+                                  Uri u = writeCacheUri(decodeData(o.optString("dataUrl", "")), sn);
+                                  uris.add(u);
+                                  if (clip == null) clip = ClipData.newRawUri(sn, u);
+                                  else clip.addItem(new ClipData.Item(u));
+                                  if (!sm.startsWith("image/")) allImg = false;
+                                  if (common == null) common = sm;
+                                  else if (!common.equals(sm)) common = allImg ? "image/*" : "*/*";
+                              }
+                              final String fm = common != null ? common : "*/*";
+                              final ClipData fc = clip;
+                              runOnUiThread(() -> {
+                                  try {
+                                      Intent i = new Intent(Intent.ACTION_SEND_MULTIPLE);
+                                      i.setType(fm);
+                                      i.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris);
+                                      if (title != null && !title.isEmpty()) i.putExtra(Intent.EXTRA_SUBJECT, title);
+                                      if (text != null && !text.isEmpty()) i.putExtra(Intent.EXTRA_TEXT, text);
+                                      if (fc != null) i.setClipData(fc);
+                                      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                      Intent ch = Intent.createChooser(i, (title != null && !title.isEmpty()) ? title : "Share Files");
+                                      ch.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                      startActivity(ch);
+                                  } catch (Exception e) { toast("Share failed: " + e.getMessage()); }
+                              });
+                          } catch (Exception e) { toast("Share failed: " + e.getMessage()); }
+                      }).start();
+                  }
+
+                  @JavascriptInterface
+                  public void saveBase64(final String dataUrl, final String rawName, final String rawMime) {
+                      new Thread(() -> {
+                          try {
+                              String hm = rawMime;
+                              if (dataUrl != null && dataUrl.startsWith("data:")) {
+                                  int semi = dataUrl.indexOf(';'), comma = dataUrl.indexOf(',');
+                                  int end = (semi > 5 && (comma < 0 || semi < comma)) ? semi : comma;
+                                  if (end > 5) {
+                                      String ex = dataUrl.substring(5, end).trim();
+                                      if (!ex.isEmpty()) hm = ex;
+                                  }
+                              }
+                              final String mime = resolveMime(hm, rawName);
+                              final String name = cleanName(rawName, mime);
+                              final byte[] bytes = decodeData(dataUrl);
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                  boolean img = mime.startsWith("image/") && !mime.equals("image/svg+xml");
+                                  boolean ok = img && saveMediaStore(bytes, name, mime, true);
+                                  if (!ok) ok = saveMediaStore(bytes, name, mime, false);
+                                  if (!ok) {
+                                      toast("Opening share menu to save...");
+                                      shareSingle(bytes, name, mime, "Save File", "");
+                                  }
+                              } else if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) {
+                                  saveLegacy(bytes, name, mime);
+                              } else {
+                                  pendingBytes = bytes; pendingName = name; pendingMime = mime;
+                                  runOnUiThread(() -> ActivityCompat.requestPermissions(MainActivity.this, new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE));
+                              }
+                          } catch (Exception e) { toast("Download failed: " + e.getMessage()); }
+                      }).start();
+                  }
+
+                  @JavascriptInterface
+                  public void copyText(final String text) {
+                      runOnUiThread(() -> {
+                          try {
+                              ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                              if (cm != null) {
+                                  cm.setPrimaryClip(ClipData.newPlainText("TestPro Report", text != null ? text : ""));
+                                  toast("Copied to clipboard");
+                              }
+                          } catch (Exception e) { toast("Copy failed: " + e.getMessage()); }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void openExternal(final String url) {
+                      runOnUiThread(() -> {
+                          try {
+                              if (url == null || url.isEmpty()) return;
+                              Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                              i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                              startActivity(i);
+                          } catch (Exception e) {
+                              if (url != null && url.startsWith("whatsapp://")) {
+                                  try {
+                                      Intent fb = new Intent(Intent.ACTION_VIEW, Uri.parse(url.replace("whatsapp://", "https://api.whatsapp.com/")));
+                                      fb.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                      startActivity(fb);
+                                      return;
+                                  } catch (Exception ignored) {}
+                              }
+                              toast("No app found to open this link");
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void printPage() {
+                      runOnUiThread(() -> {
+                          try {
+                              WebView wv = getBridge() != null ? getBridge().getWebView() : null;
+                              PrintManager pm = (PrintManager) getSystemService(Context.PRINT_SERVICE);
+                              if (wv != null && pm != null) {
+                                  String job = "TestPro_Report_" + System.currentTimeMillis();
+                                  pm.print(job, wv.createPrintDocumentAdapter(job), new PrintAttributes.Builder().build());
+                              }
+                          } catch (Exception e) { toast("Print unavailable: " + e.getMessage()); }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void showToast(final String msg) {
+                      toast(msg != null ? msg : "");
+                  }
+              }
+          }
+          EOF
+
+          node - << 'EOF'
+          const fs = require('fs');
+          const p = 'android/app/src/main/AndroidManifest.xml';
+          let xml = fs.readFileSync(p, 'utf8');
+          const perms = [
+            '<uses-permission android:name="android.permission.INTERNET" />',
+            '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
+            '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />'
+          ];
+          for (const perm of perms) {
+            const m = perm.match(/android:name="([^"]+)"/);
+            if (m && !xml.includes(m[1])) xml = xml.replace('<application', perm + '\n    <application');
+          }
+          if (!xml.includes('<queries>')) {
+            const q = '\n    <queries>'
+              + '\n        <package android:name="com.whatsapp" />'
+              + '\n        <package android:name="com.whatsapp.w4b" />'
+              + '\n        <package android:name="org.telegram.messenger" />'
+              + '\n        <intent><action android:name="android.intent.action.SEND" /><data android:mimeType="*/*" /></intent>'
+              + '\n        <intent><action android:name="android.intent.action.SEND_MULTIPLE" /><data android:mimeType="*/*" /></intent>'
+              + '\n        <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="https" /></intent>'
+              + '\n        <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="whatsapp" /></intent>'
+              + '\n    </queries>\n    ';
+            xml = xml.replace('<application', q + '<application');
+          }
+          if (!xml.includes('androidx.core.content.FileProvider')) {
+            const pr = '\n        <provider'
+              + '\n            android:name="androidx.core.content.FileProvider"'
+              + '\n            android:authorities="${applicationId}.fileprovider"'
+              + '\n            android:exported="false"'
+              + '\n            android:grantUriPermissions="true">'
+              + '\n            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />'
+              + '\n        </provider>\n    ';
+            xml = xml.replace('</application>', pr + '</application>');
+          }
+          fs.writeFileSync(p, xml, 'utf8');
+          EOF
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TestPro-Marks-Full-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
